@@ -1,7 +1,12 @@
-# Verze pluginu: 2026.11.02.Fix_SN_8_registers
+# Verze pluginu: 2026.12.04.Periods_from_inverter
 # Kompatibilita: Home Assistant 2025.11+ / Solax Modbus 2025.x a novější (V3 Architecture)
 #
 # HISTORIE A POPIS ZMĚN:
+# 2026.12.04 - Periody nabíjení/vybíjení se čtou ze střídače a zapisují hned při změně entity.
+#              Dříve byly jen lokální v HA: ukazovaly výchozí hodnoty místo skutečného nastavení,
+#              "Uložit nastavení Periody" bez ručního nastavení limitu zapsalo limit 0 %
+#              a "Uložit aktivaci period" vypnulo periody zapnuté v aplikaci.
+#              Povolení periody mění jen svůj bit v registru 53006. Klíče entit se nemění.
 # 2026.11.02 - Sériové číslo (10000) čteno jako 8 registrů podle protokolu. Střídač na dotaz
 #              na 4 registry vrací 16 bajtů dat, což nový transport (tmodbus) odmítne
 #              chybou 'Invalid response PDU length: expected 10, got 18'.
@@ -12,15 +17,12 @@
 #              Oprava inicializace pluginu (přidáno 'kw_only=True' a 'TIME_TYPES=[]').
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from homeassistant.components.button import ButtonEntityDescription
-from homeassistant.components.number import NumberDeviceClass, NumberEntityDescription
-from homeassistant.components.select import SelectEntityDescription
+from homeassistant.components.number import NumberDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
-from homeassistant.components.switch import SwitchEntityDescription
 from homeassistant.const import (
     PERCENTAGE,
     UnitOfElectricCurrent,
@@ -31,12 +33,32 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.util import dt as dt_util
 
 # Importy pro novou architekturu [cite: 8]
 from .pymodbus_compat import DataType, convert_from_registers
-from custom_components.solax_modbus.const import *
+from custom_components.solax_modbus.const import (
+    BaseModbusButtonEntityDescription,
+    BaseModbusNumberEntityDescription,
+    BaseModbusSelectEntityDescription,
+    BaseModbusSensorEntityDescription,
+    BaseModbusSwitchEntityDescription,
+    REGISTER_S16,
+    REGISTER_S32,
+    REGISTER_STR,
+    REGISTER_U16,
+    REGISTER_U32,
+    REGISTER_WORDS,
+    REG_HOLDING,
+    SCAN_GROUP_AUTO,
+    SCAN_GROUP_FAST,
+    SCAN_GROUP_MEDIUM,
+    WRITE_MULTI_MODBUS,
+    WRITE_SINGLE_MODBUS,
+    plugin_base,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,7 +105,7 @@ class SunwayModbusSensorEntityDescription(BaseModbusSensorEntityDescription):
 
 TIME_OPTIONS_SUNWAY: Dict[int, str] = {}
 for h in range(24):
-    for m in range(0, 60, 5):
+    for m in range(60):
         TIME_OPTIONS_SUNWAY[h * TIME_HOUR_SCALE + m] = f"{h:02d}:{m:02d}"
 
 def sunway_rtc_function(initval: List[int], descr: Any, datadict: Dict[str, Any]) -> Optional[datetime]:
@@ -114,31 +136,24 @@ def value_function_sync_rtc_sunway(initval: Any, descr: Any, datadict: Dict[str,
     ]
 
 def create_period_write_payload(period_num: int, data: Dict[str, Any]) -> Optional[List[Tuple[str, int]]]:
-    """Sestaví payload pro zápis jedné periody nabíjení/vybíjení."""
-    start_time_str = data.get(f"period_{period_num}_start_time", "00:00")
-    stop_time_str = data.get(f"period_{period_num}_stop_time", "00:00")
-    power_limit_pct = data.get(f"period_{period_num}_power_limit", 0.0)
+    """Znovu zapíše aktuální nastavení periody (hodnoty přečtené ze střídače / nastavené v HA)."""
+    keys = [f"period_{period_num}_{k}" for k in ("charge_discharge_mode", "ac_charge_enable", "power_limit", "start_time", "stop_time")]
+    if any(data.get(k) is None for k in keys):
+        _LOGGER.error(f"Sunway: perioda {period_num} ještě nebyla přečtena ze střídače, nic se nezapisuje")
+        return None
+    mode_str, ac_charge, power_limit_pct, start_time_str, stop_time_str = (data[k] for k in keys)
     try:
-        mode_str = data.get(f"period_{period_num}_charge_discharge_mode", "Žádný")
-        ac_charge = data.get(f"period_{period_num}_ac_charge_enable", False)
-        
         charge_discharge_setting = 2 if mode_str == "Vybíjení" else 1 if mode_str == "Nabíjení" else 0
-        battery_charge_by = 1 if ac_charge else 0
-        power_limit_val = int(float(power_limit_pct) * 10)
-        
-        start_h, start_m = map(int, start_time_str.split(":"))
-        stop_h, stop_m = map(int, stop_time_str.split(":"))
-        start_time_val = (start_h * TIME_HOUR_SCALE + start_m)
-        stop_time_val = (stop_h * TIME_HOUR_SCALE + stop_m)
-        
+        start_h, start_m = map(int, str(start_time_str).split(":"))
+        stop_h, stop_m = map(int, str(stop_time_str).split(":"))
         return [
             (REGISTER_U16, charge_discharge_setting),
-            (REGISTER_U16, battery_charge_by),
+            (REGISTER_U16, 1 if ac_charge else 0),
             (REGISTER_U16, 0xFFFF),
-            (REGISTER_U16, power_limit_val),
+            (REGISTER_U16, int(round(float(power_limit_pct) * 10))),
             (REGISTER_U16, 0xFFFF),
-            (REGISTER_U16, start_time_val),
-            (REGISTER_U16, stop_time_val)
+            (REGISTER_U16, start_h * TIME_HOUR_SCALE + start_m),
+            (REGISTER_U16, stop_h * TIME_HOUR_SCALE + stop_m),
         ]
     except (ValueError, TypeError) as e:
         _LOGGER.error(f"Sunway: Chyba formátu dat pro periodu {period_num}: {e}")
@@ -148,12 +163,44 @@ def decode_sunway_time(val: Optional[int], _, __) -> str:
     if val is None: return "N/A"
     return f"{(val >> 8):02d}:{(val & 0xFF):02d}"
 
-def create_periods_enable_payload(i: Any, d: Any, data: Dict[str, Any]) -> List[Tuple[str, int]]:
-    periods_enable_mask = 0
-    for period_num in range(1, 7):
-        if data.get(f"period_{period_num}_charge_discharge_enable", False):
-            periods_enable_mask |= 1 << (period_num - 1)
-    return [(REGISTER_U16, periods_enable_mask)]
+def create_periods_enable_payload(i: Any, d: Any, data: Dict[str, Any]) -> Optional[List[Tuple[str, int]]]:
+    """Znovu zapíše masku period tak, jak je ve střídači / jak ji změnily přepínače."""
+    mask = data.get("periods_enable_mask")
+    if mask is None:
+        _LOGGER.error("Sunway: maska period (53006) ještě nebyla přečtena, nic se nezapisuje")
+        return None
+    return [(REGISTER_U16, int(mask))]
+
+
+def _period_reg(period_num: int, offset: int) -> int:
+    return PERIOD_BASE_REG + (period_num - 1) * PERIOD_OFFSET + offset
+
+
+def _period_enabled_state(period_num: int) -> Any:
+    """Vypočtený stav 0/1 jedné periody z bitové masky 53006."""
+
+    def fn(initval: Any, descr: Any, datadict: Dict[str, Any]) -> Optional[int]:
+        mask = datadict.get("periods_enable_mask")
+        if mask is None:
+            return None
+        return (int(mask) >> (period_num - 1)) & 1
+
+    return fn
+
+
+def _period_enable_switch(period_num: int) -> Any:
+    """Read-modify-write masky 53006: změní jen bit této periody, ostatní periody zůstanou."""
+
+    def fn(bit: Any, state: Any, sensor_key: Any, datadict: Dict[str, Any]) -> int:
+        mask = datadict.get("periods_enable_mask")
+        if mask is None:
+            raise HomeAssistantError("Sunway: maska period (registr 53006) ještě nebyla přečtena")
+        new_mask = (int(mask) & ~(1 << (period_num - 1))) | ((1 if state else 0) << (period_num - 1))
+        datadict["periods_enable_mask"] = new_mask  # rychlé druhé přepnutí už vidí novou masku
+        return new_mask
+
+    return fn
+
 
 def value_function_energy_no_negative(val: Any, descr: Any, datadict: Dict[str, Any]) -> Optional[float]:
     """
@@ -187,12 +234,12 @@ NUMBER_TYPES = [
     SunwayModbusNumberEntityDescription(name="Nastavení maximálního výkonu ze sítě", key="max_grid_power_value_setting", register=50009, fmt="f", native_min_value=0, native_max_value=20, native_step=0.1, scale=0.1, native_unit_of_measurement="kVA", device_class=NumberDeviceClass.APPARENT_POWER, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG),
     SunwayModbusNumberEntityDescription(name="On-grid DOD baterie", key="on_grid_battery_dod", register=52503, fmt="f", native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, native_unit_of_measurement=PERCENTAGE, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:battery-arrow-down"),
     SunwayModbusNumberEntityDescription(name="Off-grid DOD baterie", key="off_grid_battery_dod", register=52505, fmt="f", native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, native_unit_of_measurement=PERCENTAGE, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:battery-arrow-down-outline"),
-    SunwayModbusNumberEntityDescription(name="Perioda 1: Limit výkonu (%)", key="period_1_power_limit", write_method=WRITE_DATA_LOCAL, native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=1, entity_category=EntityCategory.CONFIG, initvalue=100.0),
-    SunwayModbusNumberEntityDescription(name="Perioda 2: Limit výkonu (%)", key="period_2_power_limit", write_method=WRITE_DATA_LOCAL, native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=1, entity_category=EntityCategory.CONFIG, initvalue=100.0),
-    SunwayModbusNumberEntityDescription(name="Perioda 3: Limit výkonu (%)", key="period_3_power_limit", write_method=WRITE_DATA_LOCAL, native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=1, entity_category=EntityCategory.CONFIG, initvalue=100.0),
-    SunwayModbusNumberEntityDescription(name="Perioda 4: Limit výkonu (%)", key="period_4_power_limit", write_method=WRITE_DATA_LOCAL, native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=1, entity_category=EntityCategory.CONFIG, initvalue=100.0),
-    SunwayModbusNumberEntityDescription(name="Perioda 5: Limit výkonu (%)", key="period_5_power_limit", write_method=WRITE_DATA_LOCAL, native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=1, entity_category=EntityCategory.CONFIG, initvalue=100.0),
-    SunwayModbusNumberEntityDescription(name="Perioda 6: Limit výkonu (%)", key="period_6_power_limit", write_method=WRITE_DATA_LOCAL, native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=1, entity_category=EntityCategory.CONFIG, initvalue=100.0),
+    SunwayModbusNumberEntityDescription(name="Perioda 1: Limit výkonu (%)", key="period_1_power_limit", register=_period_reg(1, 3), write_method=WRITE_SINGLE_MODBUS, fmt="f", native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, entity_category=EntityCategory.CONFIG),
+    SunwayModbusNumberEntityDescription(name="Perioda 2: Limit výkonu (%)", key="period_2_power_limit", register=_period_reg(2, 3), write_method=WRITE_SINGLE_MODBUS, fmt="f", native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, entity_category=EntityCategory.CONFIG),
+    SunwayModbusNumberEntityDescription(name="Perioda 3: Limit výkonu (%)", key="period_3_power_limit", register=_period_reg(3, 3), write_method=WRITE_SINGLE_MODBUS, fmt="f", native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, entity_category=EntityCategory.CONFIG),
+    SunwayModbusNumberEntityDescription(name="Perioda 4: Limit výkonu (%)", key="period_4_power_limit", register=_period_reg(4, 3), write_method=WRITE_SINGLE_MODBUS, fmt="f", native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, entity_category=EntityCategory.CONFIG),
+    SunwayModbusNumberEntityDescription(name="Perioda 5: Limit výkonu (%)", key="period_5_power_limit", register=_period_reg(5, 3), write_method=WRITE_SINGLE_MODBUS, fmt="f", native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, entity_category=EntityCategory.CONFIG),
+    SunwayModbusNumberEntityDescription(name="Perioda 6: Limit výkonu (%)", key="period_6_power_limit", register=_period_reg(6, 3), write_method=WRITE_SINGLE_MODBUS, fmt="f", native_unit_of_measurement=PERCENTAGE, device_class=NumberDeviceClass.POWER_FACTOR, native_min_value=0.0, native_max_value=100.0, native_step=0.1, scale=0.1, entity_category=EntityCategory.CONFIG),
     SunwayModbusNumberEntityDescription(name="EMS: Výkon baterie", key="ems_battery_power_setting", register=50207, write_method=WRITE_SINGLE_MODBUS, fmt="i", native_min_value=-10000, native_max_value=10000, native_step=100, register_data_type=REGISTER_S16, scale=10, native_unit_of_measurement=UnitOfPower.WATT, device_class=NumberDeviceClass.POWER, entity_category=EntityCategory.CONFIG, icon="mdi:battery-charging-high"),
     SunwayModbusNumberEntityDescription(name="EMS: Cílový AC výkon (celkový)", key="ems_total_ac_power_setting", register=50203, write_method=WRITE_SINGLE_MODBUS, fmt="i", native_min_value=-10000, native_max_value=10000, native_step=100, register_data_type=REGISTER_S16, scale=10, native_unit_of_measurement=UnitOfPower.WATT, device_class=NumberDeviceClass.POWER, entity_category=EntityCategory.CONFIG, icon="mdi:transmission-tower"),
     SunwayModbusNumberEntityDescription(name="EMS: Cílový AC výkon Fáze A", key="ems_phase_a_power_setting", register=50204, write_method=WRITE_SINGLE_MODBUS, fmt="i", native_min_value=-5000, native_max_value=5000, native_step=100, register_data_type=REGISTER_S16, scale=10, native_unit_of_measurement=UnitOfPower.WATT, device_class=NumberDeviceClass.POWER, entity_category=EntityCategory.CONFIG),
@@ -205,24 +252,24 @@ SELECT_TYPES = [
     SunwayModbusSelectEntityDescription(name="Pracovní režim hybridního střídače", key="hybrid_inverter_working_mode", register=50000, option_dict={1: "Obecný režim", 2: "Ekonomický režim", 3: "Režim UPS", 258: "EMS Obecný režim", 259: "EMS Režim řízení AC", 513: "EMS Režim řízení baterie", 772: "EMS Off-Grid režim"}, entity_category=EntityCategory.CONFIG),
     SunwayModbusSelectEntityDescription(name="Režim nastavení AC výkonu střídače", key="inverter_ac_power_setting_mode", register=50202, option_dict={0: "Vypnuto", 1: "Nastavení celkového výkonu", 2: "Nastavení výkonu pro každou fázi"}, entity_category=EntityCategory.CONFIG),
     SunwayModbusSelectEntityDescription(name="Nastavení priority výstupního výkonu", key="priority_power_output_setting", register=50210, option_dict={0: "Priorita výstupu z FV", 1: "Priorita výstupu z baterie"}, entity_category=EntityCategory.CONFIG),
-    SunwayModbusSelectEntityDescription(name="Perioda 1: Režim Nabíjení/Vybíjení", key="period_1_charge_discharge_mode", write_method=WRITE_DATA_LOCAL, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG, initvalue="Žádný"),
-    SunwayModbusSelectEntityDescription(name="Perioda 1: Čas začátku", key="period_1_start_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 1: Čas konce", key="period_1_stop_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 2: Režim Nabíjení/Vybíjení", key="period_2_charge_discharge_mode", write_method=WRITE_DATA_LOCAL, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG, initvalue="Žádný"),
-    SunwayModbusSelectEntityDescription(name="Perioda 2: Čas začátku", key="period_2_start_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 2: Čas konce", key="period_2_stop_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 3: Režim Nabíjení/Vybíjení", key="period_3_charge_discharge_mode", write_method=WRITE_DATA_LOCAL, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG, initvalue="Žádný"),
-    SunwayModbusSelectEntityDescription(name="Perioda 3: Čas začátku", key="period_3_start_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 3: Čas konce", key="period_3_stop_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 4: Režim Nabíjení/Vybíjení", key="period_4_charge_discharge_mode", write_method=WRITE_DATA_LOCAL, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG, initvalue="Žádný"),
-    SunwayModbusSelectEntityDescription(name="Perioda 4: Čas začátku", key="period_4_start_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 4: Čas konce", key="period_4_stop_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 5: Režim Nabíjení/Vybíjení", key="period_5_charge_discharge_mode", write_method=WRITE_DATA_LOCAL, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG, initvalue="Žádný"),
-    SunwayModbusSelectEntityDescription(name="Perioda 5: Čas začátku", key="period_5_start_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 5: Čas konce", key="period_5_stop_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 6: Režim Nabíjení/Vybíjení", key="period_6_charge_discharge_mode", write_method=WRITE_DATA_LOCAL, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG, initvalue="Žádný"),
-    SunwayModbusSelectEntityDescription(name="Perioda 6: Čas začátku", key="period_6_start_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start", initvalue="00:00"),
-    SunwayModbusSelectEntityDescription(name="Perioda 6: Čas konce", key="period_6_stop_time", write_method=WRITE_DATA_LOCAL, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end", initvalue="00:00"),
+    SunwayModbusSelectEntityDescription(name="Perioda 1: Režim Nabíjení/Vybíjení", key="period_1_charge_discharge_mode", register=_period_reg(1, 0), write_method=WRITE_SINGLE_MODBUS, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSelectEntityDescription(name="Perioda 1: Čas začátku", key="period_1_start_time", register=_period_reg(1, 5), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start"),
+    SunwayModbusSelectEntityDescription(name="Perioda 1: Čas konce", key="period_1_stop_time", register=_period_reg(1, 6), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end"),
+    SunwayModbusSelectEntityDescription(name="Perioda 2: Režim Nabíjení/Vybíjení", key="period_2_charge_discharge_mode", register=_period_reg(2, 0), write_method=WRITE_SINGLE_MODBUS, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSelectEntityDescription(name="Perioda 2: Čas začátku", key="period_2_start_time", register=_period_reg(2, 5), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start"),
+    SunwayModbusSelectEntityDescription(name="Perioda 2: Čas konce", key="period_2_stop_time", register=_period_reg(2, 6), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end"),
+    SunwayModbusSelectEntityDescription(name="Perioda 3: Režim Nabíjení/Vybíjení", key="period_3_charge_discharge_mode", register=_period_reg(3, 0), write_method=WRITE_SINGLE_MODBUS, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSelectEntityDescription(name="Perioda 3: Čas začátku", key="period_3_start_time", register=_period_reg(3, 5), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start"),
+    SunwayModbusSelectEntityDescription(name="Perioda 3: Čas konce", key="period_3_stop_time", register=_period_reg(3, 6), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end"),
+    SunwayModbusSelectEntityDescription(name="Perioda 4: Režim Nabíjení/Vybíjení", key="period_4_charge_discharge_mode", register=_period_reg(4, 0), write_method=WRITE_SINGLE_MODBUS, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSelectEntityDescription(name="Perioda 4: Čas začátku", key="period_4_start_time", register=_period_reg(4, 5), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start"),
+    SunwayModbusSelectEntityDescription(name="Perioda 4: Čas konce", key="period_4_stop_time", register=_period_reg(4, 6), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end"),
+    SunwayModbusSelectEntityDescription(name="Perioda 5: Režim Nabíjení/Vybíjení", key="period_5_charge_discharge_mode", register=_period_reg(5, 0), write_method=WRITE_SINGLE_MODBUS, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSelectEntityDescription(name="Perioda 5: Čas začátku", key="period_5_start_time", register=_period_reg(5, 5), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start"),
+    SunwayModbusSelectEntityDescription(name="Perioda 5: Čas konce", key="period_5_stop_time", register=_period_reg(5, 6), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end"),
+    SunwayModbusSelectEntityDescription(name="Perioda 6: Režim Nabíjení/Vybíjení", key="period_6_charge_discharge_mode", register=_period_reg(6, 0), write_method=WRITE_SINGLE_MODBUS, option_dict={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSelectEntityDescription(name="Perioda 6: Čas začátku", key="period_6_start_time", register=_period_reg(6, 5), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-start"),
+    SunwayModbusSelectEntityDescription(name="Perioda 6: Čas konce", key="period_6_stop_time", register=_period_reg(6, 6), write_method=WRITE_SINGLE_MODBUS, option_dict=TIME_OPTIONS_SUNWAY, entity_category=EntityCategory.CONFIG, icon="mdi:clock-end"),
 ]
 
 SWITCH_TYPES = [
@@ -234,18 +281,18 @@ SWITCH_TYPES = [
     SunwayModbusSwitchEntityDescription(name="Off-grid ochrana SOC baterie", key="off_grid_battery_soc_protection_switch", register=52504, write_method=WRITE_SINGLE_MODBUS, register_bit=0, value_function=lambda bit, state, sk, d: 1 if state else 0, sensor_key="off_grid_battery_soc_protection_switch_state", entity_category=EntityCategory.CONFIG, icon="mdi:battery-lock-outline"),
     SunwayModbusSwitchEntityDescription(name="Zapnout/Vypnout Off-grid funkci", key="off_grid_function_switch", value_function=lambda bit, state, sk, d: 1 if state else 0, register=50200, write_method=WRITE_SINGLE_MODBUS),
     SunwayModbusSwitchEntityDescription(name="Vymazat příznak přetížení v Off-grid", key="clear_off_grid_overload_flag", value_function=lambda bit, state, sk, d: 1 if state else 0, register=50201, write_method=WRITE_SINGLE_MODBUS),
-    SunwayModbusSwitchEntityDescription(name="Perioda 1: Povolit nabíjení/vybíjení", key="period_1_charge_discharge_enable", sensor_key="period_1_charge_discharge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 2: Povolit nabíjení/vybíjení", key="period_2_charge_discharge_enable", sensor_key="period_2_charge_discharge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 3: Povolit nabíjení/vybíjení", key="period_3_charge_discharge_enable", sensor_key="period_3_charge_discharge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 4: Povolit nabíjení/vybíjení", key="period_4_charge_discharge_enable", sensor_key="period_4_charge_discharge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 5: Povolit nabíjení/vybíjení", key="period_5_charge_discharge_enable", sensor_key="period_5_charge_discharge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 6: Povolit nabíjení/vybíjení", key="period_6_charge_discharge_enable", sensor_key="period_6_charge_discharge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 1: Povolit nabíjení ze sítě", key="period_1_ac_charge_enable", sensor_key="period_1_ac_charge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug", initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 2: Povolit nabíjení ze sítě", key="period_2_ac_charge_enable", sensor_key="period_2_ac_charge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug", initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 3: Povolit nabíjení ze sítě", key="period_3_ac_charge_enable", sensor_key="period_3_ac_charge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug", initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 4: Povolit nabíjení ze sítě", key="period_4_ac_charge_enable", sensor_key="period_4_ac_charge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug", initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 5: Povolit nabíjení ze sítě", key="period_5_ac_charge_enable", sensor_key="period_5_ac_charge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug", initvalue=False),
-    SunwayModbusSwitchEntityDescription(name="Perioda 6: Povolit nabíjení ze sítě", key="period_6_ac_charge_enable", sensor_key="period_6_ac_charge_enable", write_method=WRITE_DATA_LOCAL, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug", initvalue=False),
+    SunwayModbusSwitchEntityDescription(name="Perioda 1: Povolit nabíjení/vybíjení", key="period_1_charge_discharge_enable", sensor_key="period_1_charge_discharge_enable", register=53006, register_bit=0, value_function=_period_enable_switch(1), write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSwitchEntityDescription(name="Perioda 2: Povolit nabíjení/vybíjení", key="period_2_charge_discharge_enable", sensor_key="period_2_charge_discharge_enable", register=53006, register_bit=0, value_function=_period_enable_switch(2), write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSwitchEntityDescription(name="Perioda 3: Povolit nabíjení/vybíjení", key="period_3_charge_discharge_enable", sensor_key="period_3_charge_discharge_enable", register=53006, register_bit=0, value_function=_period_enable_switch(3), write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSwitchEntityDescription(name="Perioda 4: Povolit nabíjení/vybíjení", key="period_4_charge_discharge_enable", sensor_key="period_4_charge_discharge_enable", register=53006, register_bit=0, value_function=_period_enable_switch(4), write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSwitchEntityDescription(name="Perioda 5: Povolit nabíjení/vybíjení", key="period_5_charge_discharge_enable", sensor_key="period_5_charge_discharge_enable", register=53006, register_bit=0, value_function=_period_enable_switch(5), write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSwitchEntityDescription(name="Perioda 6: Povolit nabíjení/vybíjení", key="period_6_charge_discharge_enable", sensor_key="period_6_charge_discharge_enable", register=53006, register_bit=0, value_function=_period_enable_switch(6), write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG),
+    SunwayModbusSwitchEntityDescription(name="Perioda 1: Povolit nabíjení ze sítě", key="period_1_ac_charge_enable", sensor_key="period_1_ac_charge_enable", register=_period_reg(1, 1), value_function=lambda bit, state, sk, d: 1 if state else 0, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug"),
+    SunwayModbusSwitchEntityDescription(name="Perioda 2: Povolit nabíjení ze sítě", key="period_2_ac_charge_enable", sensor_key="period_2_ac_charge_enable", register=_period_reg(2, 1), value_function=lambda bit, state, sk, d: 1 if state else 0, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug"),
+    SunwayModbusSwitchEntityDescription(name="Perioda 3: Povolit nabíjení ze sítě", key="period_3_ac_charge_enable", sensor_key="period_3_ac_charge_enable", register=_period_reg(3, 1), value_function=lambda bit, state, sk, d: 1 if state else 0, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug"),
+    SunwayModbusSwitchEntityDescription(name="Perioda 4: Povolit nabíjení ze sítě", key="period_4_ac_charge_enable", sensor_key="period_4_ac_charge_enable", register=_period_reg(4, 1), value_function=lambda bit, state, sk, d: 1 if state else 0, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug"),
+    SunwayModbusSwitchEntityDescription(name="Perioda 5: Povolit nabíjení ze sítě", key="period_5_ac_charge_enable", sensor_key="period_5_ac_charge_enable", register=_period_reg(5, 1), value_function=lambda bit, state, sk, d: 1 if state else 0, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug"),
+    SunwayModbusSwitchEntityDescription(name="Perioda 6: Povolit nabíjení ze sítě", key="period_6_ac_charge_enable", sensor_key="period_6_ac_charge_enable", register=_period_reg(6, 1), value_function=lambda bit, state, sk, d: 1 if state else 0, write_method=WRITE_SINGLE_MODBUS, entity_category=EntityCategory.CONFIG, icon="mdi:power-plug"),
 ]
 
 SENSOR_TYPES = [
@@ -270,6 +317,13 @@ SENSOR_TYPES = [
     SunwayModbusSensorEntityDescription(key="hybrid_inverter_working_mode", register=50000, scale={1: "Obecný režim", 2: "Ekonomický režim", 3: "Režim UPS", 258: "EMS Obecný režim", 259: "EMS Režim řízení AC", 513: "EMS Režim řízení baterie", 772: "EMS Off-Grid režim"}, internal=True),
     SunwayModbusSensorEntityDescription(key="inverter_ac_power_setting_mode", register=50202, scale={0: "Vypnuto", 1: "Nastavení celkového výkonu", 2: "Nastavení výkonu pro každou fázi"}, internal=True),
     SunwayModbusSensorEntityDescription(key="priority_power_output_setting", register=50210, scale={0: "Priorita výstupu z FV", 1: "Priorita výstupu z baterie"}, internal=True),
+    SunwayModbusSensorEntityDescription(key="periods_enable_mask", register=53006, internal=True),
+    SunwayModbusSensorEntityDescription(key="period_1_charge_discharge_enable", value_function=_period_enabled_state(1), depends_on=["periods_enable_mask"], internal=True),
+    SunwayModbusSensorEntityDescription(key="period_2_charge_discharge_enable", value_function=_period_enabled_state(2), depends_on=["periods_enable_mask"], internal=True),
+    SunwayModbusSensorEntityDescription(key="period_3_charge_discharge_enable", value_function=_period_enabled_state(3), depends_on=["periods_enable_mask"], internal=True),
+    SunwayModbusSensorEntityDescription(key="period_4_charge_discharge_enable", value_function=_period_enabled_state(4), depends_on=["periods_enable_mask"], internal=True),
+    SunwayModbusSensorEntityDescription(key="period_5_charge_discharge_enable", value_function=_period_enabled_state(5), depends_on=["periods_enable_mask"], internal=True),
+    SunwayModbusSensorEntityDescription(key="period_6_charge_discharge_enable", value_function=_period_enabled_state(6), depends_on=["periods_enable_mask"], internal=True),
     SunwayModbusSensorEntityDescription(key="period_1_charge_discharge_mode", register=PERIOD_BASE_REG + 0, scale={0: "Žádný", 1: "Nabíjení", 2: "Vybíjení"}, internal=True),
     SunwayModbusSensorEntityDescription(key="period_1_ac_charge_enable", register=PERIOD_BASE_REG + 1, scale={0: False, 1: True}, internal=True),
     SunwayModbusSensorEntityDescription(key="period_1_power_limit", register=PERIOD_BASE_REG + 3, scale=0.1, internal=True),
